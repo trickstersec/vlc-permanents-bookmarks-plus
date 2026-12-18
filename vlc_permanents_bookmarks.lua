@@ -574,8 +574,6 @@ function main_dialog()
     dialog_UI:add_button("Close", vlc.deactivate, 1, 5, 1, 1)
 
     -- bookmarks list
-    -- ~ !important: invisible_label must be created before bookmarks_list
-    bookmarks_dialog['invisible_label'] = dialog_UI:add_label('', 2, 2, 0, 0)
     bookmarks_dialog['bookmarks_list'] = dialog_UI:add_list(2, 2, 1, 14)
 
     -- footer message_label
@@ -588,28 +586,9 @@ end
 function showBookmarks()
     if bookmarks_dialog['bookmarks_list'] then
         bookmarks_dialog['bookmarks_list']:clear()
-        local maxText = ''
-        local count = 0
         for idx, b in ipairs(Bookmarks) do
             local text = '#' .. idx .. ' - ' .. b.formattedTime .. 'ㅤ-ㅤ' .. b.label
             bookmarks_dialog['bookmarks_list']:add_value(text, idx)
-
-            -- for dialog width autofit
-            if #text > #maxText then
-                maxText = text
-            end
-            text = idx .. b.label
-            if #text > count then
-                count = #text
-            end
-        end
-        -- max dialog width = 480px
-        count = math.floor(count * 8.5) + 140
-        if count < 480 then
-            bookmarks_dialog['invisible_label']:set_text("<p style='font-size: 15px; margin-left: 24px;'>" .. maxText ..
-                                                             "</p>")
-        else
-            bookmarks_dialog['invisible_label']:set_text("<p style='font-size: 15px; margin-left: 480px;'>.</p>")
         end
     end
 end
