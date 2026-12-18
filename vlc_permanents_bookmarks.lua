@@ -1,13 +1,17 @@
 -------------- Global variables ---------------------------------------
+local BOOKMARK_EXT = ".bookmarksplus"
 local mediaFile = {}
 local input = nil
 local Bookmarks = {}
 local selectedBookmarkId = nil
 local bookmarkFilePath = nil
+local fallbackBookmarkFilePath = nil
+local bookmarksDir = nil
+local slash = "/"
 -- UI
 local dialog_UI = nil
 local bookmarks_dialog = {}
-local dialog_title = "VLC Permanents Bookmarks"
+local dialog_title = "VLC Permanents Bookmarks Plus"
 ------------------------------------------------------------------------
 
 -- VLC defined callback functions --------------------------------------
@@ -15,11 +19,11 @@ local dialog_title = "VLC Permanents Bookmarks"
 function descriptor()
     return {
         title = dialog_title,
-        version = "1.0.1",
-        author = "Bucchio",
-        url = 'https://github.com/JacopoBucchioni/vlc-permanents-bookmarks',
-        shortdesc = "Bookmarks",
-        description = "Save bookmarks for your media files and store them permanently.",
+        version = "2.0.0",
+        author = "Bucchio (forked & enhanced by trickstersec)",
+        url = 'https://github.com/trickstersec/vlc-permanents-bookmarks-plus',
+        shortdesc = "Bookmarks Plus",
+        description = "Save bookmarks for your media files as portable sidecar files (.bookmarksplus) stored alongside each video.",
         capabilities = {"menu", "input-listener"}
     }
 end
@@ -29,8 +33,7 @@ function activate()
     vlc.msg.dbg("[Activate extension] Welcome! Start saving your bookmarks!")
     local ok, err = pcall(check_config)
     if not ok then
-        vlc.msg.err(err)
-        return false
+        vlc.msg.warn("Config warning: " .. tostring(err))
     end
     show_gui()
 end
@@ -60,19 +63,18 @@ end
 
 -- related to capabilities={"input-listener"} in descriptor()
 -- triggered by Start/Stop media input event
-function input_changed() -- ~ !important: deve essere qualcosa di veloce
+function input_changed() -- ~ !important: must remain fast
     vlc.msg.dbg("[Input changed]")
     if dialog_UI then
         dialog_UI:hide()
-
-        input = nil
-        mediaFile = nil
-        mediaFile = {}
-        Bookmarks = nil
-        Bookmarks = {}
-        selectedBookmarkId = nil
-        bookmarkFilePath = nil
     end
+
+    input = nil
+    mediaFile = {}
+    Bookmarks = {}
+    selectedBookmarkId = nil
+    bookmarkFilePath = nil
+    fallbackBookmarkFilePath = nil
 end
 
 -- triggered by available media input meta data?
@@ -81,42 +83,206 @@ function meta_changed()
 end
 -- End VLC defined callback functions ----------------------------------
 
+-- // Cross-OS path and UTF-8 safe file helpers
+function split_path(path)
+    if not path then
+        return nil, nil
+    end
+    local dir, filename = string.match(path, "^(.*[/\\])([^/\\]+)$")
+    return dir, filename
+end
+
+function open_file(filePath, mode)
+    if vlc and vlc.io and vlc.io.open then
+        return vlc.io.open(filePath, mode)
+    end
+    return io.open(filePath, mode)
+end
+
+function file_exists(filePath)
+    if not filePath then
+        return false
+    end
+    local file = open_file(filePath, "rb")
+    if file then
+        file:close()
+        return true
+    end
+    return false
+end
+
+function delete_file(filePath)
+    if not filePath then
+        return false
+    end
+    if vlc and vlc.io and vlc.io.unlink then
+        local res = vlc.io.unlink(filePath)
+        return res == 0
+    end
+    local ok = os.remove(filePath)
+    return ok ~= nil
+end
+
+function read_file_content(filePath)
+    local file, err = open_file(filePath, "rb")
+    if not file then
+        return nil, err or "Failed to open file"
+    end
+    local chunks = {}
+    while true do
+        local chunk = file:read(65536)
+        if not chunk or chunk == "" then
+            break
+        end
+        table.insert(chunks, chunk)
+    end
+    file:close()
+    return table.concat(chunks)
+end
+
+function hashString(str)
+    if not str or #str == 0 then
+        return nil
+    end
+    local lo = #str
+    local hi = 0
+    local max_size = 4294967296
+    for i = 1, #str do
+        local b = str:byte(i)
+        lo = (lo * 31 + b) % max_size
+        hi = (hi * 37 + b + i) % max_size
+    end
+    return string.format("uri_%08x%08x", hi, lo)
+end
+
+function getLegacyBookmarkPath()
+    if not bookmarksDir then
+        return nil
+    end
+    if not mediaFile.hash then
+        getFileHash()
+    end
+    if mediaFile.hash then
+        return bookmarksDir .. slash .. mediaFile.hash
+    end
+    return nil
+end
+
 -- // Bookmarks init function
 function load_bookmarks()
-    -- mediaFile.metaTitle = vlc.input.item():name()
-    mediaFile.uri = vlc.input.item():uri()
-    if mediaFile.uri then
-        local filePath = vlc.strings.make_path(mediaFile.uri)
-        if not filePath then
-            filePath = vlc.strings.decode_uri(mediaFile.uri)
-            local match = string.match(filePath, "^.*[" .. slash .. "]([^" .. slash .. "]-).?[%a%d]*$")
-            if match then
-                filePath = match
-            end
-        else
-            mediaFile.dir, mediaFile.name = string.match(filePath,
-                "^(.*[" .. slash .. "])([^" .. slash .. "]-).?[%a%d]*$")
-        end
-        if not mediaFile.name then
-            mediaFile.name = filePath
-        end
-        -- vlc.msg.dbg("Video Meta Title: " .. mediaFile.metaTitle)
-        vlc.msg.dbg("Video URI: " .. mediaFile.uri)
-        vlc.msg.dbg("fileName: " .. mediaFile.name)
-        vlc.msg.dbg("fileDir: " .. tostring(mediaFile.dir))
+    local item = vlc.input.item()
+    if not item then
+        return
+    end
 
-        getFileHash()
-        if mediaFile.hash then
-            bookmarkFilePath = bookmarksDir .. slash .. mediaFile.hash
+    mediaFile = {}
+    Bookmarks = {}
+    bookmarkFilePath = nil
+    fallbackBookmarkFilePath = nil
+    input = vlc.object.input()
+
+    mediaFile.uri = item:uri()
+    if not mediaFile.uri then
+        return
+    end
+
+    local filePath = vlc.strings.make_path(mediaFile.uri)
+    if filePath then
+        mediaFile.dir, mediaFile.filename = split_path(filePath)
+        mediaFile.isLocal = (mediaFile.dir ~= nil and mediaFile.filename ~= nil)
+    else
+        mediaFile.isLocal = false
+    end
+
+    vlc.msg.dbg("Video URI: " .. tostring(mediaFile.uri))
+    vlc.msg.dbg("Video filename: " .. tostring(mediaFile.filename))
+    vlc.msg.dbg("Video dir: " .. tostring(mediaFile.dir))
+
+    if mediaFile.isLocal then
+        -- Resolve bookmark file relative to the video's current directory (portable across PCs/OS/external drives)
+        bookmarkFilePath = mediaFile.dir .. mediaFile.filename .. BOOKMARK_EXT
+        vlc.msg.dbg("Local bookmark file: " .. bookmarkFilePath)
+
+        if file_exists(bookmarkFilePath) then
             Bookmarks = table_load(bookmarkFilePath)
-            input = vlc.object.input()
+        else
+            -- Legacy migration: check old global bookmarks directory by media hash
+            local legacyPath = getLegacyBookmarkPath()
+            if legacyPath and file_exists(legacyPath) then
+                fallbackBookmarkFilePath = legacyPath
+                Bookmarks = table_load(legacyPath)
+                vlc.msg.dbg("Loaded legacy bookmarks from: " .. legacyPath)
+                if #Bookmarks > 0 then
+                    local saveErr = table_save(Bookmarks, bookmarkFilePath)
+                    if not saveErr then
+                        vlc.msg.dbg("Migrated legacy bookmarks to: " .. bookmarkFilePath)
+                    else
+                        vlc.msg.warn("Could not migrate legacy bookmarks to local path (" .. tostring(saveErr) .. "); keeping global fallback.")
+                    end
+                end
+            end
+        end
+    else
+        -- Network streams or non-local media: fall back to global bookmarks directory
+        local globalPath = getLegacyBookmarkPath()
+        if not globalPath and bookmarksDir then
+            local uriHash = hashString(mediaFile.uri)
+            if uriHash then
+                globalPath = bookmarksDir .. slash .. uriHash
+            end
+        end
+        if globalPath then
+            bookmarkFilePath = globalPath
+            vlc.msg.dbg("Global fallback bookmark file: " .. bookmarkFilePath)
+            if file_exists(bookmarkFilePath) then
+                Bookmarks = table_load(bookmarkFilePath)
+            end
         end
     end
+
     collectgarbage()
 end
 
+-- // Persist bookmarks with read-only fallback and empty-file cleanup
+function save_bookmarks()
+    if #Bookmarks == 0 then
+        if bookmarkFilePath and file_exists(bookmarkFilePath) then
+            delete_file(bookmarkFilePath)
+        end
+        if fallbackBookmarkFilePath and fallbackBookmarkFilePath ~= bookmarkFilePath and file_exists(fallbackBookmarkFilePath) then
+            delete_file(fallbackBookmarkFilePath)
+        end
+        return true
+    end
+
+    if bookmarkFilePath then
+        local err = table_save(Bookmarks, bookmarkFilePath)
+        if not err then
+            return true
+        end
+        vlc.msg.warn("Failed to write bookmark file " .. bookmarkFilePath .. ": " .. tostring(err))
+    end
+
+    -- Fallback to global bookmarks folder if the video's folder is read-only
+    if mediaFile.isLocal then
+        local fallbackPath = fallbackBookmarkFilePath or getLegacyBookmarkPath()
+        if fallbackPath and fallbackPath ~= bookmarkFilePath then
+            local err = table_save(Bookmarks, fallbackPath)
+            if not err then
+                fallbackBookmarkFilePath = fallbackPath
+                vlc.msg.warn("Saved bookmarks to global fallback: " .. fallbackPath)
+                return true, "Saved to global folder (video folder is read-only)"
+            end
+            vlc.msg.err("Failed to write fallback bookmark file " .. fallbackPath .. ": " .. tostring(err))
+            return false, "Failed to save bookmarks"
+        end
+    end
+
+    return false, "Failed to save bookmarks"
+end
+
 function getFileHash()
-    -- Calculate media hash
+    -- Calculate media hash (used for legacy migration and network/read-only fallback)
     local data_start = ""
     local data_end = ""
     local size
@@ -127,37 +293,47 @@ function getFileHash()
     -- Get data for hash calculation
     vlc.msg.dbg("init read hash data from stream")
     local stream = vlc.stream(mediaFile.uri)
+    if not stream then
+        vlc.msg.warn("Failed to open stream for hashing")
+        return false
+    end
+
     data_start = stream:read(chunk_size)
+    if not data_start then
+        vlc.msg.warn("Failed to read start chunk from stream")
+        return false
+    end
+
     ok, size = pcall(stream.getsize, stream)
-    if not size then
-        vlc.msg.warn("Failed to get stream size: " .. size)
+    if not ok or not size or size <= 0 then
+        vlc.msg.warn("Failed to get stream size: " .. tostring(size))
         return false
     end
     mediaFile.bytesize = size
     vlc.msg.dbg("File bytesize: " .. mediaFile.bytesize)
-    -- size = math.floor(size / 2)
-    ok, err = pcall(stream.seek, stream, size - chunk_size)
-    if not ok then
-        vlc.msg.warn("Failed to seek the stream: " .. err)
-        return false
+
+    if size > chunk_size then
+        ok, err = pcall(stream.seek, stream, size - chunk_size)
+        if not ok then
+            vlc.msg.warn("Failed to seek the stream: " .. tostring(err))
+            return false
+        end
+        data_end = stream:read(chunk_size) or ""
     end
-    data_end = stream:read(chunk_size)
-    -- stream = nil
     vlc.msg.dbg("finish Read hash data from stream")
 
     -- Hash calculation
-    -- local lo = mediaFile.bytesize
     local lo = size
     local hi = 0
-    local o, a, b, c, d, e, f, g, h
+    local a, b, c, d, e, f, g, h
     local hash_data = data_start .. data_end
     local max_size = 4294967296
     local overflow
 
     for i = 1, #hash_data, 8 do
         a, b, c, d, e, f, g, h = hash_data:byte(i, i + 7)
-        lo = lo + a + b * 256 + c * 65536 + d * 16777216
-        hi = hi + e + f * 256 + g * 65536 + h * 16777216
+        lo = lo + (a or 0) + (b or 0) * 256 + (c or 0) * 65536 + (d or 0) * 16777216
+        hi = hi + (e or 0) + (f or 0) * 256 + (g or 0) * 65536 + (h or 0) * 16777216
 
         if lo > max_size then
             overflow = math.floor(lo / max_size)
@@ -177,29 +353,35 @@ function getFileHash()
     return true
 end
 
--- // system check and extension config
+-- // system check and extension config (prepares global fallback/legacy directory)
 function check_config()
     slash = package.config:sub(1, 1)
 
-    bookmarksDir = vlc.config.userdatadir()
-    local res, err = vlc.io.mkdir(bookmarksDir, "0700")
+    local dirPath = vlc.config.userdatadir()
+    if not dirPath then
+        bookmarksDir = nil
+        return false
+    end
+
+    local res, err = vlc.io.mkdir(dirPath, "0700")
     if res ~= 0 and err ~= vlc.errno.EEXIST then
-        vlc.msg.warn("Failed to create " .. bookmarksDir)
+        vlc.msg.warn("Failed to create " .. dirPath)
+        bookmarksDir = nil
         return false
     end
     local subdirs = {"lua", "extensions", "userdata", "bookmarks"}
     for _, dir in ipairs(subdirs) do
-        res, err = vlc.io.mkdir(bookmarksDir .. slash .. dir, "0700")
+        dirPath = dirPath .. slash .. dir
+        res, err = vlc.io.mkdir(dirPath, "0700")
         if res ~= 0 and err ~= vlc.errno.EEXIST then
-            vlc.msg.warn("Failed to create " .. bookmarksDir .. slash .. dir)
+            vlc.msg.warn("Failed to create " .. dirPath)
+            bookmarksDir = nil
             return false
         end
-        bookmarksDir = bookmarksDir .. slash .. dir
     end
 
-    if bookmarksDir then
-        vlc.msg.dbg("Bookmarks directory: " .. bookmarksDir)
-    end
+    bookmarksDir = dirPath
+    vlc.msg.dbg("Global fallback bookmarks directory: " .. bookmarksDir)
 
     collectgarbage()
     return true
@@ -212,9 +394,9 @@ function table_save(t, filePath)
     end
 
     local charS, charE = "   ", "\n"
-    local file, err = io.open(filePath, "wb")
-    if err then
-        return err
+    local file, err = open_file(filePath, "wb")
+    if not file then
+        return err or "Unable to open file for writing"
     end
 
     -- initiate variables for save procedure
@@ -223,12 +405,12 @@ function table_save(t, filePath)
     }
     file:write("return {" .. charE)
 
-    for idx, t in ipairs(tables) do
+    for idx, tbl in ipairs(tables) do
         file:write("-- Table: {" .. idx .. "}" .. charE)
         file:write("{" .. charE)
         local thandled = {}
 
-        for i, v in ipairs(t) do
+        for i, v in ipairs(tbl) do
             thandled[i] = true
             local stype = type(v)
             -- only handle value
@@ -245,7 +427,7 @@ function table_save(t, filePath)
             end
         end
 
-        for i, v in pairs(t) do
+        for i, v in pairs(tbl) do
             -- escape handled values
             if (not thandled[i]) then
 
@@ -285,15 +467,35 @@ function table_save(t, filePath)
     end
     file:write("}")
     file:close()
+    return nil
 end
 
--- // The Load Function
+-- // The Load Function (UTF-8 safe & sandboxed)
 function table_load(filePath)
-    local ftables, err = loadfile(filePath)
-    if err then
-        return {}, err
+    local content, readErr = read_file_content(filePath)
+    if not content then
+        return {}, readErr
     end
-    local tables = ftables()
+
+    local ftables, loadErr
+    if setfenv and loadstring then
+        ftables, loadErr = loadstring(content)
+        if ftables then
+            setfenv(ftables, {})
+        end
+    else
+        ftables, loadErr = load(content, "bookmarks", "t", {})
+    end
+
+    if not ftables then
+        return {}, loadErr
+    end
+
+    local ok, tables = pcall(ftables)
+    if not ok or type(tables) ~= "table" or type(tables[1]) ~= "table" then
+        return {}, "Invalid bookmark file format"
+    end
+
     for idx = 1, #tables do
         local tolinki = {}
         for i, v in pairs(tables[idx]) do
@@ -319,7 +521,7 @@ function table_binInsert(t, value, fcomp)
     end
     -- Initialise compare function
     local fcomp = fcomp or fcomp_default
-    --  Initialise numbers
+    -- Initialise numbers
     local iStart, iEnd, iMid, iState = 1, #t, 1, 0
     -- Get insert position
     while iStart <= iEnd do
@@ -332,7 +534,6 @@ function table_binInsert(t, value, fcomp)
             iStart, iState = iMid + 1, 1
         end
     end
-    -- table.insert( t,(iMid+iState),value )
     return (iMid + iState)
 end
 
@@ -344,7 +545,7 @@ function table_length(t)
     return count
 end
 
--- // get number rappresenting time in microseconds and return a string with formatted time hh:mm:ss.millis
+-- // get number representing time in microseconds and return a string with formatted time hh:mm:ss.millis
 function getFormattedTime(micros)
     local millis = math.floor(micros / 1000)
     local seconds = math.floor((millis / 1000) % 60)
@@ -371,8 +572,6 @@ function main_dialog()
     dialog_UI:add_button("Rename", editBookmark, 1, 3, 1, 1)
     dialog_UI:add_button("Remove", removeBookmark, 1, 4, 1, 1)
     dialog_UI:add_button("Close", vlc.deactivate, 1, 5, 1, 1)
-    -- dialog_UI:add_button("Import", show_import_gui, 1, 10, 1, 1)
-    -- dialog_UI:add_button("Export", show_export_gui, 1, 11, 1, 1)
 
     -- bookmarks list
     -- ~ !important: invisible_label must be created before bookmarks_list
@@ -391,7 +590,7 @@ function showBookmarks()
         bookmarks_dialog['bookmarks_list']:clear()
         local maxText = ''
         local count = 0
-        for idx, b in pairs(Bookmarks) do
+        for idx, b in ipairs(Bookmarks) do
             local text = '#' .. idx .. ' - ' .. b.formattedTime .. 'ㅤ-ㅤ' .. b.label
             bookmarks_dialog['bookmarks_list']:add_value(text, idx)
 
@@ -405,7 +604,7 @@ function showBookmarks()
             end
         end
         -- max dialog width = 480px
-        count = math.floor(count * 8.5) + 140 -- TODO: ??
+        count = math.floor(count * 8.5) + 140
         if count < 480 then
             bookmarks_dialog['invisible_label']:set_text("<p style='font-size: 15px; margin-left: 24px;'>" .. maxText ..
                                                              "</p>")
@@ -418,6 +617,13 @@ end
 -- Buttons callbacks -------------------------------------------------------------
 function addBookmark()
     dlt_footer()
+    if not input then
+        input = vlc.object.input()
+    end
+    if not input then
+        bookmarks_dialog['footer_message']:set_text(setMessageStyle("No active media input"))
+        return
+    end
     if bookmarks_dialog['text_input'] then
         local label = bookmarks_dialog['text_input']:get_text()
         if string.len(label) > 0 then
@@ -443,9 +649,12 @@ function addBookmark()
                 end
                 table.insert(Bookmarks, i, b)
             end
-            table_save(Bookmarks, bookmarkFilePath)
+            local _, msg = save_bookmarks()
             showBookmarks()
             bookmarks_dialog['text_input']:set_text('Bookmark (' .. (#Bookmarks + 1) .. ')')
+            if msg then
+                bookmarks_dialog['footer_message']:set_text(setMessageStyle(msg))
+            end
         else
             bookmarks_dialog['footer_message']:set_text(setMessageStyle("Please enter your bookmark title"))
         end
@@ -454,6 +663,13 @@ end
 
 function goToBookmark()
     dlt_footer()
+    if not input then
+        input = vlc.object.input()
+    end
+    if not input then
+        bookmarks_dialog['footer_message']:set_text(setMessageStyle("No active media input"))
+        return
+    end
     if bookmarks_dialog['bookmarks_list'] then
         local selection = bookmarks_dialog['bookmarks_list']:get_selection()
         selectedBookmarkId = nil
@@ -507,12 +723,18 @@ function removeBookmark()
             end
             table.sort(selectionSorted)
 
-            for _, idx in pairs(selectionSorted) do
+            for _, idx in ipairs(selectionSorted) do
                 table.remove(Bookmarks, idx - count)
                 count = count + 1
             end
-            table_save(Bookmarks, bookmarkFilePath)
+            local _, msg = save_bookmarks()
             showBookmarks()
+            if bookmarks_dialog['text_input'] then
+                bookmarks_dialog['text_input']:set_text('Bookmark (' .. (#Bookmarks + 1) .. ')')
+            end
+            if msg then
+                bookmarks_dialog['footer_message']:set_text(setMessageStyle(msg))
+            end
         else
             bookmarks_dialog['footer_message']:set_text(setMessageStyle("Please select items you want remove"))
         end
@@ -537,7 +759,6 @@ function close_dlg()
         dialog_UI:hide()
     end
     dialog_UI = nil
-    bookmarks_dialog = nil
     bookmarks_dialog = {}
     collectgarbage() -- ~ !important
 end
@@ -560,5 +781,4 @@ function noinput_dialog()
     dialog_UI = vlc.dialog(dialog_title)
     dialog_UI:add_label(
         "<p style='font-size: 12px; text-align: center;'>Please open a media file before running this extension</p>")
-    -- dialog_UI:show()
 end
